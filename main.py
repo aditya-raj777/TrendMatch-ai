@@ -16,6 +16,18 @@ st.set_page_config(
     layout="wide", 
     initial_sidebar_state="expanded"
 )
+def resolve_path(p):
+    return os.path.join("images", os.path.basename(p.replace("\\", "/")))
+
+
+@st.cache_data(show_spinner=False)
+def load_url_image(url):
+    import requests
+    r = requests.get(url, timeout=8)
+    r.raise_for_status()
+    if len(r.content) > 10 * 1024 * 1024:
+        raise ValueError("Image too large (max 10 MB)")
+    return Image.open(io.BytesIO(r.content)).convert("RGB")
 
 def init_session():
     if "history" not in st.session_state:
@@ -169,21 +181,24 @@ def get_vision_model():
     except ImportError:
         return None, None, None
 
-@st.cache_data(show_spinner=False)
-def get_catalog_data(embeddings_path="embeddings.pkl", filenames_path="filenames.pkl"):
-    if not os.path.exists(embeddings_path) or not os.path.exists(filenames_path):
-        return None, None
-        
-    with open(embeddings_path, "rb") as f:
-        embeddings = pickle.load(f)
-        
-    with open(filenames_path, "rb") as f:
+@st.cache_resource(show_spinner=False)
+def get_catalog_data():
+    if os.path.exists("embeddings.npy"):
+        embeddings = np.load("embeddings.npy")
+    elif os.path.exists("embeddings.pkl"):
+        with open("embeddings.pkl", "rb") as f:
+            embeddings = np.array(pickle.load(f), dtype="float32")
+    else:
+        return None, None, None
+    if not os.path.exists("filenames.pkl"):
+        return None, None, None
+    with open("filenames.pkl", "rb") as f:
         file_list = pickle.load(f)
-        
-    return np.array(embeddings), file_list
+    knn = NearestNeighbors(algorithm="brute", metric="cosine").fit(embeddings)
+    return embeddings, file_list, knn
 
 def process_image_features(img, model, preprocess, keras_img):
-    resized_img = img.convert("RGB").resize((224, 224))
+    resized_img = img.convert("RGB").resize((224, 224), Image.NEAREST)
     img_array = keras_img.img_to_array(resized_img)
     expanded_img = np.expand_dims(img_array, 0)
     preprocessed_img = preprocess(expanded_img)
@@ -195,13 +210,13 @@ def process_image_features(img, model, preprocess, keras_img):
         return features / norm
     return features
 
-def find_matches(query_features, catalog_matrix, num_results=6):
-    knn = NearestNeighbors(n_neighbors=num_results+1, algorithm="brute", metric="cosine")
-    knn.fit(catalog_matrix)
+def find_matches(query_features, knn, num_results=6):
+    distances, indices = knn.kneighbors([query_features], n_neighbors=num_results + 1)
+    indices, distances = indices[0], distances[0]
+    if distances[0] < 1e-4:  
+        return indices[1:], distances[1:]
+    return indices[:num_results], distances[:num_results]
     
-    distances, indices = knn.kneighbors([query_features])
-    return indices[0][1:num_results+1], distances[0][1:num_results+1]
-
 def extract_palette(image, num_colors=3):
     small_img = image.copy().resize((50, 50)).convert("RGB")
     pixel_data = np.array(small_img).reshape(-1, 3)
@@ -223,7 +238,7 @@ def main():
 
     with st.spinner("Initializing platform..."):
         vision_model, preprocess_fn, keras_img = get_vision_model()
-        catalog_embeddings, image_paths = get_catalog_data()
+        catalog_embeddings, image_paths, knn_index = get_catalog_data()
 
     is_model_ready = vision_model is not None
     is_catalog_ready = catalog_embeddings is not None
@@ -241,7 +256,7 @@ def main():
             start_time = time.time()
             
             features = process_image_features(img_obj, vision_model, preprocess_fn, keras_img)
-            match_indices, match_distances = find_matches(features, catalog_embeddings, max_results)
+            match_indices, match_distances = find_matches(features, knn_index, max_results)
             
             end_time = time.time()
             
@@ -284,7 +299,7 @@ def main():
                 selected_image = image_paths[random_idx]
                 
                 try:
-                    loaded_img = Image.open(selected_image)
+                    loaded_img = Image.open(resolve_path(selected_image))
                     st.session_state.last_url = None
                     execute_search(loaded_img, os.path.basename(selected_image))
                 except Exception as ex:
@@ -399,7 +414,7 @@ def main():
                     match_percent = (1 - dist) * 100
                     highlight_class = "high" if match_percent >= 80 else ""
                     
-                    file_path = image_paths[idx]
+                    file_path = resolve_path(image_paths[idx])
                     current_col = grid_columns[i % grid_layout]
                     
                     with current_col:
@@ -424,9 +439,7 @@ def main():
         
         if link_input:
             try:
-                import requests
-                response = requests.get(link_input, timeout=8)
-                link_img = Image.open(io.BytesIO(response.content))
+                link_img = load_url_image(link_input)
                 
                 is_new_link = (link_input != st.session_state.last_url)
                 
@@ -453,7 +466,7 @@ def main():
                         for i, (idx, dist) in enumerate(zip(match_indices, match_distances)):
                             with res_cols[i % grid_layout]:
                                 try:
-                                    st.image(Image.open(image_paths[idx]), use_container_width=True)
+                                    st.image(Image.open(resolve_path(image_paths[idx])), use_container_width=True)
                                 except Exception:
                                     pass
                                 if show_metrics:
@@ -488,13 +501,13 @@ def main():
         
         with doc_col1:
             st.markdown("### System Architecture")
-            st.markdown("The platform leverages a custom-tuned ResNet50 convolutional neural network. We drop the final classification layer in favor of Global Max Pooling to extract a 2048-dimensional feature vector per image.")
-            st.markdown("For inference, the Euclidean distance is optimized using Cosine Similarity metrics across the vectorized catalog dataset via the K-Nearest Neighbors algorithm.")
+            st.markdown("The platform uses a pre-trained ResNet50 (ImageNet weights, frozen). The classification head is removed and Global Max Pooling gives a 2048-dimensional, L2-normalized feature vector per image.")
+            st.markdown("At query time the image's embedding is compared with the catalogue using cosine similarity and K-Nearest Neighbors.")
             
         with doc_col2:
             st.markdown("### Environment Setup")
             st.code("pip install tensorflow scikit-learn streamlit pillow requests", language="bash")
-            st.code("python feature_extractor.py\nstreamlit run app.py", language="bash")
+            st.code("python extract_features.py\nstreamlit run main.py", language="bash")
             
         st.markdown("---")
         tags = ["ResNet50", "Computer Vision", "K-NN", "Embeddings", "Streamlit", "K-Means"]
