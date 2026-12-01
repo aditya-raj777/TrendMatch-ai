@@ -1,10 +1,10 @@
-# TrendMatch AI 👕✨
+# TrendMatch AI 
 
 A fashion recommendation system that finds visually similar clothing items using Deep Learning and Computer Vision.
 
 ## About the Project
 
-TrendMatch AI allows users to upload a fashion image and receive recommendations for visually similar products from a catalogue of over 44,000 fashion items.
+TrendMatch AI allows users to upload a fashion image and receive recommendations for visually similar products from a catalogue of 44,000+ fashion items.
 
 The system uses a pre-trained ResNet50 model to extract image features and K-Nearest Neighbors (KNN) for similarity search. A Streamlit web application provides an easy-to-use interface for interacting with the recommendation engine.
 
@@ -116,4 +116,4 @@ Future Improvements
 
 Aditya Raj
 
-B.Tech Student | Machine Learning & Software Development Enthusiast
+B.Tech Student JIIT'28
